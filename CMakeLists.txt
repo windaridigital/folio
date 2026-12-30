@@ -51,6 +51,16 @@ elseif(WAYLAND_CLIENT_FOUND)
 else()
   message(STATUS "Wayland xdg-foreign-v2 transient-parent support: disabled")
 endif()
+
+set(FOLIO_ABERTURA_SDK "" CACHE PATH "Path to Abertura Qt6 SDK (sdks/cpp-qt) to enable native MCP support")
+if(FOLIO_ABERTURA_SDK AND EXISTS "${FOLIO_ABERTURA_SDK}/CMakeLists.txt")
+  set(ABERTURA_QT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${FOLIO_ABERTURA_SDK}" "${CMAKE_BINARY_DIR}/abertura-qt")
+  target_link_libraries(folio_core PUBLIC Abertura::Qt)
+  target_compile_definitions(folio_core PRIVATE FOLIO_ABERTURA=1)
+  message(STATUS "Abertura native MCP support: enabled (${FOLIO_ABERTURA_SDK})")
+endif()
+
 target_compile_options(folio_core PUBLIC -Wall -Wextra)
 
 # Precompile Folio's QML and JS with qmlcachegen so cold start loads compiled

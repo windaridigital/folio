@@ -16,6 +16,7 @@
 #include <memory>
 #include <vector>
 
+#include "abertura_bridge.h"
 #include "chooser.h"
 #include "dragpicture.h"
 #include "filemanager1.h"
@@ -412,6 +413,7 @@ int main(int argc, char *argv[]) {
     if (!windows->open(start, select))
         return 1;
     FileManager1::registerOn(windows);
+    AberturaBridge::registerOn(windows);
 
     return app.exec();
 }
