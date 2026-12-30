@@ -4,9 +4,13 @@
 
 #include "abertura/AberturaServer.h"
 #include "backend.h"
+#include "fileops.h"
 #include "foldermodel.h"
 #include "windows.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 
@@ -43,6 +47,10 @@ void registerOn(Windows *windows) {
 
     abertura::ToolAnnotations mutating;
     mutating.readOnly = false;
+
+    abertura::ToolAnnotations destructive;
+    destructive.readOnly = false;
+    destructive.destructive = true;
 
     server->registerTool(
         QStringLiteral("get_location"),
@@ -181,6 +189,208 @@ void registerOn(Windows *windows) {
             }
             b->goUp();
             return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("location"), b->path()}};
+        });
+
+    server->registerTool(
+        QStringLiteral("create_folder"),
+        QStringLiteral("Create a new folder in the active Folio directory (or specified folder) using Folio's native FileOps with undo support"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("name")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("name"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("New folder name (must not contain path separators)")}}},
+                 {QStringLiteral("folder"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Optional parent directory; defaults to the currently open Folio folder")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Backend *b = windows->latest();
+            FileOps *ops = windows->latestFileOps();
+            if (!b || !ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+            if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") ||
+                name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("invalid folder name")}};
+            }
+            QString folder = args.value(QStringLiteral("folder")).toString().trimmed();
+            if (folder.isEmpty()) {
+                folder = b->path();
+            } else if (folder.startsWith(QStringLiteral("~/"))) {
+                folder = QDir::homePath() + folder.mid(1);
+            }
+            const QString err = ops->createFolder(folder, name);
+            if (!err.isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+            }
+            if (folder == b->path() && b->folder()) {
+                b->expectSelection(name);
+                b->folder()->reload();
+            }
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("path"), QDir(folder).filePath(name)},
+                {QStringLiteral("name"), name},
+            };
+        });
+
+    server->registerTool(
+        QStringLiteral("create_file"),
+        QStringLiteral("Create a new file in the active Folio directory (or specified folder) without overwriting existing files"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("name")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("name"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("New file name (must not contain path separators)")}}},
+                 {QStringLiteral("folder"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Optional parent directory; defaults to the currently open Folio folder")}}},
+                 {QStringLiteral("content"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Optional initial UTF-8 text content (default empty)")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Backend *b = windows->latest();
+            if (!b) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+            if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") ||
+                name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("invalid file name")}};
+            }
+            QString folder = args.value(QStringLiteral("folder")).toString().trimmed();
+            if (folder.isEmpty()) {
+                folder = b->path();
+            } else if (folder.startsWith(QStringLiteral("~/"))) {
+                folder = QDir::homePath() + folder.mid(1);
+            }
+            const QFileInfo dirInfo(folder);
+            if (!dirInfo.exists() || !dirInfo.isDir()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("target folder does not exist")}};
+            }
+            const QString fullPath = QDir(folder).filePath(name);
+            QFile file(fullPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+                return QJsonObject{
+                    {QStringLiteral("ok"), false},
+                    {QStringLiteral("error"),
+                     file.exists() ? QStringLiteral("file already exists (refusing to overwrite)")
+                                   : file.errorString()},
+                };
+            }
+            const QByteArray bytes = args.value(QStringLiteral("content")).toString().toUtf8();
+            if (!bytes.isEmpty() && file.write(bytes) != bytes.size()) {
+                const QString writeErr = file.errorString();
+                file.close();
+                return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), writeErr}};
+            }
+            file.close();
+            if (folder == b->path() && b->folder()) {
+                b->expectSelection(name);
+                b->folder()->reload();
+            }
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("path"), fullPath},
+                {QStringLiteral("name"), name},
+                {QStringLiteral("bytes_written"), bytes.size()},
+            };
+        });
+
+    server->registerTool(
+        QStringLiteral("rename_item"),
+        QStringLiteral("Rename a file or folder using Folio's native FileOps with undo support"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("new_name")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("new_name"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Backend *b = windows->latest();
+            FileOps *ops = windows->latestFileOps();
+            if (!b || !ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QString path = args.value(QStringLiteral("path")).toString();
+            const QString newName = args.value(QStringLiteral("new_name")).toString().trimmed();
+            const QString err = ops->rename(path, newName);
+            if (!err.isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+            }
+            if (b->folder()) {
+                b->expectSelection(newName);
+                b->folder()->reload();
+            }
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("path"), QFileInfo(path).dir().filePath(newName)},
+            };
+        });
+
+    server->registerTool(
+        QStringLiteral("trash_items"),
+        QStringLiteral("Move one or more files or folders to the system Trash (destructive)"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("paths")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("paths"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                              {QStringLiteral("items"),
+                               QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}},
+             }},
+        },
+        destructive,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            FileOps *ops = windows->latestFileOps();
+            if (!ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            QStringList paths;
+            for (const QJsonValue &v : args.value(QStringLiteral("paths")).toArray()) {
+                if (v.isString()) {
+                    paths.append(v.toString());
+                }
+            }
+            if (paths.isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("paths must not be empty")}};
+            }
+            ops->trash(paths);
+            return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("count"), paths.size()}};
         });
 
     server->start();

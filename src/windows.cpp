@@ -114,6 +114,10 @@ Backend *Windows::latest() const {
     return m_windows.isEmpty() ? nullptr : m_windows.first().main.backend;
 }
 
+FileOps *Windows::latestFileOps() const {
+    return m_windows.isEmpty() ? nullptr : m_windows.first().main.fileOps;
+}
+
 void Windows::close(QObject *window) {
     for (int i = 0; i < m_windows.size(); ++i) {
         if (m_windows[i].main.item != window)

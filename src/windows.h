@@ -38,6 +38,7 @@ public:
 
     // The most recently opened window.
     Backend *latest() const;
+    FileOps *latestFileOps() const;
 
     // Splits a window: a second folder pane, with its own folder, history
     // and selection, starting at `folder`. Returns the pane, for Main.qml to
