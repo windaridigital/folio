@@ -118,6 +118,32 @@ FileOps *Windows::latestFileOps() const {
     return m_windows.isEmpty() ? nullptr : m_windows.first().main.fileOps;
 }
 
+Backend *Windows::backendAt(int index, bool splitPane) const {
+    if (index < 0 || index >= m_windows.size())
+        return nullptr;
+    const Window &w = m_windows.at(index);
+    return splitPane ? w.split.backend : w.main.backend;
+}
+
+FileOps *Windows::fileOpsAt(int index, bool splitPane) const {
+    if (index < 0 || index >= m_windows.size())
+        return nullptr;
+    const Window &w = m_windows.at(index);
+    return splitPane ? w.split.fileOps : w.main.fileOps;
+}
+
+QObject *Windows::windowObjectAt(int index) const {
+    if (index < 0 || index >= m_windows.size())
+        return nullptr;
+    return m_windows.at(index).main.item.data();
+}
+
+bool Windows::hasSplitAt(int index) const {
+    if (index < 0 || index >= m_windows.size())
+        return false;
+    return !m_windows.at(index).split.item.isNull();
+}
+
 void Windows::close(QObject *window) {
     for (int i = 0; i < m_windows.size(); ++i) {
         if (m_windows[i].main.item != window)

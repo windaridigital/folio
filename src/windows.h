@@ -40,6 +40,15 @@ public:
     Backend *latest() const;
     FileOps *latestFileOps() const;
 
+    // Accessors for native automation bridges (e.g. Abertura).
+    int windowCount() const { return m_windows.size(); }
+    Backend *backendAt(int index, bool splitPane = false) const;
+    FileOps *fileOpsAt(int index, bool splitPane = false) const;
+    QObject *windowObjectAt(int index) const;
+    bool hasSplitAt(int index) const;
+    Places *places() const { return m_places; }
+    Plugins *plugins() const { return m_plugins; }
+
     // Splits a window: a second folder pane, with its own folder, history
     // and selection, starting at `folder`. Returns the pane, for Main.qml to
     // put on the right.
