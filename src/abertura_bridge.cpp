@@ -6,6 +6,7 @@
 #include "backend.h"
 #include "fileops.h"
 #include "foldermodel.h"
+#include "mounter.h"
 #include "places.h"
 #include "plugins.h"
 #include "windows.h"
@@ -17,6 +18,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMetaObject>
+#include <QMimeDatabase>
+#include <QQuickWindow>
 #include <QVariant>
 
 namespace AberturaBridge {
@@ -86,6 +89,44 @@ void registerOn(Windows *windows) {
     server->setDesktopFile(QStringLiteral("folio.desktop"));
     server->addTrait(QStringLiteral("org.abertura.trait.navigator.v1"));
     server->enableUiInspector();
+
+    // Wire live push notifications so subscribed agents receive updates without polling.
+    auto hookWindowSignals = [server](Backend *b, FileOps *ops) {
+        if (b) {
+            QObject::connect(b, &Backend::pathChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("path")); });
+            QObject::connect(b, &Backend::busyChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("busy")); });
+            QObject::connect(b, &Backend::previewingChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("preview")); });
+            if (b->folder()) {
+                QObject::connect(b->folder(), &FolderModel::selectionChanged, server,
+                                 [server]() { server->scheduleContextChanged(QStringLiteral("selection")); });
+            }
+            if (b->mounter()) {
+                QObject::connect(b->mounter(), &Mounter::askingChanged, server,
+                                 [server]() { server->scheduleContextChanged(QStringLiteral("mount_prompt")); });
+            }
+        }
+        if (ops) {
+            QObject::connect(ops, &FileOps::busyChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("file_job")); });
+            QObject::connect(ops, &FileOps::clashChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("clash")); });
+            QObject::connect(ops, &FileOps::historyChanged, server,
+                             [server]() { server->scheduleContextChanged(QStringLiteral("history")); });
+        }
+    };
+    for (int i = 0; i < windows->windowCount(); ++i) {
+        hookWindowSignals(windows->backendAt(i, false), windows->fileOpsAt(i, false));
+    }
+    QObject::connect(windows, &Windows::windowOpened, server,
+                     [server, hookWindowSignals](Backend *b, FileOps *ops) {
+                         hookWindowSignals(b, ops);
+                         server->scheduleContextChanged(QStringLiteral("window_opened"));
+                     });
+    QObject::connect(windows, &Windows::windowClosed, server,
+                     [server]() { server->scheduleContextChanged(QStringLiteral("window_closed")); });
 
     server->setContextProvider([windows]() -> QJsonObject {
         Backend *b = windows->latest();
@@ -1392,6 +1433,583 @@ void registerOn(Windows *windows) {
                                {QStringLiteral("plugin"), plugin},
                                {QStringLiteral("action"), action},
                                {QStringLiteral("count"), paths.size()}};
+        });
+
+    // -------------------------------------------------------------------------
+    // File Details, Jobs, Clashes, Drives, Permissions, Tree & Window Control
+    // -------------------------------------------------------------------------
+
+    server->registerTool(
+        QStringLiteral("describe_item"),
+        QStringLiteral("Inspect rich file/folder metadata (MIME type, size, permissions, trash origin, and Folio details panel)"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("path")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+             }},
+        },
+        readOnly,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.backend) {
+                return noWindowError(t);
+            }
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            const QFileInfo fi(path);
+            if (!fi.exists() && !fi.isSymLink()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("path does not exist")}};
+            }
+            QMimeDatabase mimes;
+            const FolderModel::Entry entry = FolderModel::entryFor(fi, mimes);
+            const bool inTrash = FileOps::inTrash(path);
+            t.backend->describe(FolderModel::toMap(entry), inTrash);
+
+            QJsonObject out{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("path"), path},
+                {QStringLiteral("name"), entry.name},
+                {QStringLiteral("is_dir"), entry.isDir},
+                {QStringLiteral("size"), entry.size},
+                {QStringLiteral("kind"), entry.kind},
+                {QStringLiteral("mime"), entry.mime},
+                {QStringLiteral("type_name"), FolderModel::typeName(entry.mime)},
+                {QStringLiteral("modified"), entry.modified.toString(Qt::ISODate)},
+                {QStringLiteral("executable"), fi.isExecutable()},
+                {QStringLiteral("symlink"), fi.isSymLink()},
+                {QStringLiteral("in_trash"), inTrash},
+                {QStringLiteral("describing"), t.backend->describing()},
+                {QStringLiteral("details"), variantToJson(t.backend->details())},
+            };
+            if (inTrash) {
+                out[QStringLiteral("original_path")] = FileOps::originalPath(path);
+                out[QStringLiteral("deleted_at")] =
+                    FileOps::deletedAt(path).toString(Qt::ISODate);
+            }
+            return out;
+        });
+
+    server->registerTool(
+        QStringLiteral("get_jobs"),
+        QStringLiteral("Inspect active file-transfer progress, queued copy/move jobs, and any active filename clash prompt"),
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), paneProps}},
+        readOnly,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.fileOps) {
+                return noWindowError(t);
+            }
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("busy"), t.fileOps->busy()},
+                {QStringLiteral("progress"), t.fileOps->progress()},
+                {QStringLiteral("queued"), t.fileOps->queued()},
+                {QStringLiteral("queue"), QJsonArray::fromStringList(t.fileOps->queue())},
+                {QStringLiteral("clash"), variantToJson(t.fileOps->clash())},
+                {QStringLiteral("undo_name"), t.fileOps->undoName()},
+            };
+        });
+
+    server->registerTool(
+        QStringLiteral("cancel_job"),
+        QStringLiteral("Cancel the currently running file job, or dequeue a specific waiting job by index"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("queue_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Optional 0-based index in queue to cancel before it starts; omit to cancel active job")}}},
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.fileOps) {
+                return noWindowError(t);
+            }
+            if (args.contains(QStringLiteral("queue_index"))) {
+                const int idx = args.value(QStringLiteral("queue_index")).toInt(-1);
+                t.fileOps->dequeue(idx);
+                return QJsonObject{{QStringLiteral("ok"), true},
+                                   {QStringLiteral("dequeued_index"), idx}};
+            }
+            t.fileOps->cancel();
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("cancelled_active"), true}};
+        });
+
+    server->registerTool(
+        QStringLiteral("clear_queue"),
+        QStringLiteral("Clear all waiting copy/move jobs in Folio's queue (active job continues)"),
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), paneProps}},
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.fileOps) {
+                return noWindowError(t);
+            }
+            const int prev = t.fileOps->queued();
+            t.fileOps->clearQueue();
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("cleared_count"), prev}};
+        });
+
+    server->registerTool(
+        QStringLiteral("resolve_clash"),
+        QStringLiteral("Answer an active filename collision prompt ('replace', 'skip', 'both', or 'cancel')"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("choice")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("choice"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("enum"),
+                               QJsonArray{QStringLiteral("replace"), QStringLiteral("skip"),
+                                          QStringLiteral("both"), QStringLiteral("cancel")}}}},
+                 {QStringLiteral("for_all"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Apply this choice to remaining collisions (default false)")}}},
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.fileOps) {
+                return noWindowError(t);
+            }
+            if (t.fileOps->clash().isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no active filename clash")}};
+            }
+            const QString choice = args.value(QStringLiteral("choice")).toString().toLower();
+            if (choice == QStringLiteral("cancel")) {
+                t.fileOps->dropClash();
+            } else {
+                t.fileOps->answerClash(choice, args.value(QStringLiteral("for_all")).toBool(false));
+            }
+            return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("choice"), choice}};
+        });
+
+    server->registerTool(
+        QStringLiteral("mount_drive"),
+        QStringLiteral("Mount an unmounted drive listed in list_places (by its 'volume' object path)"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("volume")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("volume"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("identity"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("volume_key"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Places *places = windows->places();
+            if (!places) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("places unavailable")}};
+            }
+            const QString vol = args.value(QStringLiteral("volume")).toString();
+            places->mount(vol, args.value(QStringLiteral("identity")).toString(),
+                          args.value(QStringLiteral("volume_key")).toString());
+            return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("volume"), vol}};
+        });
+
+    server->registerTool(
+        QStringLiteral("eject_drive"),
+        QStringLiteral("Safely leave and eject/unmount a mounted drive at path"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("identity")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("identity"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Drive identity string from list_places")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Places *places = windows->places();
+            if (!places) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("places unavailable")}};
+            }
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            const QString identity = args.value(QStringLiteral("identity")).toString();
+            places->leave(path);
+            places->eject(path, identity);
+            return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("path"), path}};
+        });
+
+    server->registerTool(
+        QStringLiteral("get_mount_prompt"),
+        QStringLiteral("Inspect any active remote-share (SFTP/SMB) mount question or connection prompt"),
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), paneProps}},
+        readOnly,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.backend || !t.backend->mounter()) {
+                return noWindowError(t);
+            }
+            Mounter *m = t.backend->mounter();
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("busy"), m->busy()},
+                {QStringLiteral("asking"), m->asking()},
+                {QStringLiteral("prompt"), m->prompt()},
+                {QStringLiteral("user"), m->user()},
+                {QStringLiteral("needs_domain"), m->needsDomain()},
+                {QStringLiteral("domain"), m->domain()},
+                {QStringLiteral("guest_allowed"), m->guestAllowed()},
+                {QStringLiteral("choices"), QJsonArray::fromStringList(m->choices())},
+            };
+        });
+
+    server->registerTool(
+        QStringLiteral("answer_mount_prompt"),
+        QStringLiteral("Answer a non-password remote-mount prompt (guest connect, multiple-choice index, or cancel)"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("guest"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+                 {QStringLiteral("choice"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("0-based index into get_mount_prompt choices")}}},
+                 {QStringLiteral("cancel"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.backend || !t.backend->mounter()) {
+                return noWindowError(t);
+            }
+            Mounter *m = t.backend->mounter();
+            if (!m->asking()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no active mount prompt")}};
+            }
+            if (args.value(QStringLiteral("cancel")).toBool(false)) {
+                m->cancel();
+                return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("action"), QStringLiteral("cancel")}};
+            }
+            if (args.value(QStringLiteral("guest")).toBool(false)) {
+                m->connectAsGuest();
+                return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("action"), QStringLiteral("guest")}};
+            }
+            if (args.contains(QStringLiteral("choice"))) {
+                const int idx = args.value(QStringLiteral("choice")).toInt(-1);
+                m->choose(idx);
+                return QJsonObject{{QStringLiteral("ok"), true},
+                                   {QStringLiteral("action"), QStringLiteral("choice")},
+                                   {QStringLiteral("choice"), idx}};
+            }
+            return QJsonObject{{QStringLiteral("ok"), false},
+                               {QStringLiteral("error"), QStringLiteral("specify guest, choice, or cancel")}};
+        });
+
+    server->registerTool(
+        QStringLiteral("set_executable"),
+        QStringLiteral("Toggle executable permission (chmod +x / -x) on one or more regular files"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("paths"), QStringLiteral("executable")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("paths"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                              {QStringLiteral("items"),
+                               QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}},
+                 {QStringLiteral("executable"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            FileOps *ops = windows->latestFileOps();
+            if (!ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QStringList paths = extractPaths(args);
+            if (paths.isEmpty() || !ops->canSetExecutable(paths)) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"),
+                                    QStringLiteral("paths must be owned regular files")}};
+            }
+            const bool on = args.value(QStringLiteral("executable")).toBool();
+            ops->setExecutable(paths, on);
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("count"), paths.size()},
+                               {QStringLiteral("executable"), on}};
+        });
+
+    server->registerTool(
+        QStringLiteral("set_default_app"),
+        QStringLiteral("Set the default application for the MIME type of a file"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("app_id")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("app_id"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            FileOps *ops = windows->latestFileOps();
+            if (!ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            const QString appId = args.value(QStringLiteral("app_id")).toString().trimmed();
+            if (path.isEmpty() || appId.isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("path and app_id are required")}};
+            }
+            ops->setDefaultApp(path, appId);
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("path"), path},
+                               {QStringLiteral("app_id"), appId}};
+        });
+
+    server->registerTool(
+        QStringLiteral("yank_paths"),
+        QStringLiteral("Copy one or more file/folder paths as plain text onto the clipboard"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("paths")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("paths"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                              {QStringLiteral("items"),
+                               QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            FileOps *ops = windows->latestFileOps();
+            if (!ops) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            const QStringList paths = extractPaths(args);
+            if (paths.isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("paths must not be empty")}};
+            }
+            ops->yank(paths);
+            return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("count"), paths.size()}};
+        });
+
+    server->registerTool(
+        QStringLiteral("expand_folder"),
+        QStringLiteral("Expand or collapse a subfolder inline inside Folio's list tree view"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("expanded")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("expanded"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                 {QStringLiteral("pane"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                              {QStringLiteral("enum"),
+                               QJsonArray{QStringLiteral("main"), QStringLiteral("split")}}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.backend || !t.backend->folder()) {
+                return noWindowError(t);
+            }
+            FolderModel *m = t.backend->folder();
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            int row = m->indexOfPath(path);
+            if (row < 0) {
+                row = m->indexOf(path);
+            }
+            if (row < 0) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("folder not visible in current view")}};
+            }
+            const bool expanded = args.value(QStringLiteral("expanded")).toBool();
+            m->setExpanded(row, expanded);
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("path"), path},
+                               {QStringLiteral("expanded"), expanded}};
+        });
+
+    server->registerTool(
+        QStringLiteral("collapse_all"),
+        QStringLiteral("Collapse all inline-expanded subfolders in Folio's list tree view"),
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), paneProps}},
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const TargetPane t = resolvePane(windows, args);
+            if (!t.backend || !t.backend->folder()) {
+                return noWindowError(t);
+            }
+            t.backend->folder()->collapseAll();
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        });
+
+    server->registerTool(
+        QStringLiteral("reorder_pin"),
+        QStringLiteral("Move a pinned sidebar folder to the position occupied by another pin"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("destination")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("destination"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Places *places = windows->places();
+            if (!places) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("places unavailable")}};
+            }
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            const QString dest = expandUserPath(args.value(QStringLiteral("destination")).toString());
+            const bool moved = places->movePin(path, dest);
+            return QJsonObject{{QStringLiteral("ok"), moved},
+                               {QStringLiteral("path"), path},
+                               {QStringLiteral("destination"), dest}};
+        });
+
+    server->registerTool(
+        QStringLiteral("set_hidden_from_home"),
+        QStringLiteral("Hide or show a Home folder in Folio's sidebar Home section"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("required"),
+             QJsonArray{QStringLiteral("path"), QStringLiteral("hidden")}},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("path"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                 {QStringLiteral("hidden"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            Places *places = windows->places();
+            if (!places) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("places unavailable")}};
+            }
+            const QString path = expandUserPath(args.value(QStringLiteral("path")).toString());
+            const bool hidden = args.value(QStringLiteral("hidden")).toBool();
+            if (hidden) {
+                places->hideFromHome(path);
+            } else {
+                places->showInHome(path);
+            }
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("path"), path},
+                               {QStringLiteral("hidden"), places->hiddenFromHome(path)}};
+        });
+
+    server->registerTool(
+        QStringLiteral("clear_recents"),
+        QStringLiteral("Clear Folio's Recents file history list"),
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}},
+        mutating,
+        [windows](const QJsonObject &) -> QJsonObject {
+            Backend *b = windows->latest();
+            if (!b) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no open Folio window")}};
+            }
+            b->clearRecents();
+            return QJsonObject{{QStringLiteral("ok"), true}};
+        });
+
+    server->registerTool(
+        QStringLiteral("close_window"),
+        QStringLiteral("Close a Folio window by index (refuses to close the last window unless allow_last=true)"),
+        QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("properties"),
+             QJsonObject{
+                 {QStringLiteral("window_index"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                 {QStringLiteral("allow_last"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                              {QStringLiteral("description"),
+                               QStringLiteral("Set true to allow closing the final remaining window (default false)")}}},
+             }},
+        },
+        mutating,
+        [windows](const QJsonObject &args) -> QJsonObject {
+            const int wi = args.value(QStringLiteral("window_index")).toInt(0);
+            const bool allowLast = args.value(QStringLiteral("allow_last")).toBool(false);
+            if (windows->windowCount() <= 1 && !allowLast) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"),
+                                    QStringLiteral("refusing to close the last Folio window without allow_last=true")}};
+            }
+            auto *win = qobject_cast<QQuickWindow *>(windows->windowObjectAt(wi));
+            if (!win) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"), QStringLiteral("no Folio window at index")}};
+            }
+            win->close();
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("closed_index"), wi}};
         });
 
     server->start();

@@ -55,6 +55,10 @@ public:
     Q_INVOKABLE QObject *openSplit(QObject *window, const QString &folder);
     Q_INVOKABLE void closeSplit(QObject *window);
 
+signals:
+    void windowOpened(Backend *backend, FileOps *fileOps);
+    void windowClosed();
+
 private:
     struct Pane {
         QPointer<QObject> item;

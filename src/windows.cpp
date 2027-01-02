@@ -107,6 +107,7 @@ Backend *Windows::open(const QString &folder, const QString &select, QObject *ch
             main.backend->folder()->setShowHidden(true);
         main.backend->showItem(folder + "/" + select);
     }
+    emit windowOpened(main.backend, main.fileOps);
     return main.backend;
 }
 
@@ -153,6 +154,7 @@ void Windows::close(QObject *window) {
         // backend also closes its preview, if one is open.
         release(w.split);
         release(w.main);
+        emit windowClosed();
         return;
     }
 }
